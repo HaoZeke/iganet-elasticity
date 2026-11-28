@@ -1129,6 +1129,100 @@ private:
     typename Customizable::template input_interior_knot_indices_t<0> G_knot_indices_boundary_;
     typename Customizable::template input_interior_coeff_indices_t<0> G_coeff_indices_boundary_;
 
+    // Interior second derivatives for the strong-form residual. The basis
+    // values and derivatives of the geometry and of the displacement space at
+    // the interior collocation points, the inverse Jacobian and the parametric
+    // Hessians of the geometry do not depend on the network; they are prepared
+    // once, and a closure only contracts the current displacement
+    // coefficients with the prepared basis values.
+    using geo_spline_t = std::decay_t<decltype(std::declval<GeometryMap>().template space<0>())>;
+    using var_spline_t = std::decay_t<decltype(std::declval<Variable>().template space<0>())>;
+    std::optional<typename geo_spline_t::PreparedEvaluation> geoPrepInterior_;
+    std::optional<typename var_spline_t::PreparedEvaluation> varPrepInterior_;
+    torch::Tensor invJInterior_;
+    std::array<torch::Tensor, 3> hessGInterior_;
+
+    /// @brief d2 u_c / dx_i dx_j at the interior collocation points, (i, j, c)
+    struct InteriorHessian {
+        std::array<torch::Tensor, 27> h;
+        torch::Tensor& operator()(int i, int j, int c) { return h[i + 3 * j + 9 * c]; }
+    };
+
+    /// @brief Prepares the geometry terms and the displacement basis at the
+    /// interior collocation points
+    void prepare_interior_hessian() {
+        using iganet::deriv;
+        const auto& xi = interiorCollPts_.interior();
+        const auto& G  = this->template input<0>().template space<0>();
+        const auto& U  = this->template output<0>().template space<0>();
+        geoPrepInterior_.emplace(G.template prepare_evaluation<
+            deriv::dx, deriv::dy, deriv::dz, deriv::dx ^ 2, deriv::dx + deriv::dy,
+            deriv::dx + deriv::dz, deriv::dy ^ 2, deriv::dy + deriv::dz, deriv::dz ^ 2>(xi));
+        varPrepInterior_.emplace(U.template prepare_evaluation<
+            deriv::dx, deriv::dy, deriv::dz, deriv::dx ^ 2, deriv::dx + deriv::dy,
+            deriv::dx + deriv::dz, deriv::dy ^ 2, deriv::dy + deriv::dz, deriv::dz ^ 2>(xi));
+        const auto& gp = *geoPrepInterior_;
+        const auto gx = G.template eval_from_prepared<deriv::dx>(gp);
+        const auto gy = G.template eval_from_prepared<deriv::dy>(gp);
+        const auto gz = G.template eval_from_prepared<deriv::dz>(gp);
+        // J[:, a, k] = d G_a / d xi_k
+        const auto J = torch::stack({torch::stack({*gx[0], *gy[0], *gz[0]}, 1),
+                                     torch::stack({*gx[1], *gy[1], *gz[1]}, 1),
+                                     torch::stack({*gx[2], *gy[2], *gz[2]}, 1)}, 1);
+        invJInterior_ = torch::linalg_inv(J);
+        hessGInterior_ = parametric_hessians_from_prepared(G, gp);
+    }
+
+    /// @brief Parametric Hessians [N, 3, 3] of each component of a spline
+    template <typename Spline, typename Prepared>
+    static std::array<torch::Tensor, 3> parametric_hessians_from_prepared(const Spline& S,
+                                                                          const Prepared& p) {
+        using iganet::deriv;
+        const auto xx = S.template eval_from_prepared<deriv::dx ^ 2>(p);
+        const auto xy = S.template eval_from_prepared<deriv::dx + deriv::dy>(p);
+        const auto xz = S.template eval_from_prepared<deriv::dx + deriv::dz>(p);
+        const auto yy = S.template eval_from_prepared<deriv::dy ^ 2>(p);
+        const auto yz = S.template eval_from_prepared<deriv::dy + deriv::dz>(p);
+        const auto zz = S.template eval_from_prepared<deriv::dz ^ 2>(p);
+        std::array<torch::Tensor, 3> h;
+        for (int c = 0; c < 3; ++c)
+            h[c] = torch::stack({torch::stack({*xx[c], *xy[c], *xz[c]}, 1),
+                                 torch::stack({*xy[c], *yy[c], *yz[c]}, 1),
+                                 torch::stack({*xz[c], *yz[c], *zz[c]}, 1)}, 1);
+        return h;
+    }
+
+    /// @brief Physical Hessians of the current displacement at the interior
+    /// collocation points: J^-T (H_xi u_c - sum_k (grad u)_ck H_xi G_k) J^-1
+    InteriorHessian interior_hessian() {
+        using iganet::deriv;
+        if (!varPrepInterior_)
+            prepare_interior_hessian();
+        const auto& U  = this->template output<0>().template space<0>();
+        const auto& vp = *varPrepInterior_;
+        const auto ux = U.template eval_from_prepared<deriv::dx>(vp);
+        const auto uy = U.template eval_from_prepared<deriv::dy>(vp);
+        const auto uz = U.template eval_from_prepared<deriv::dz>(vp);
+        const auto gradUxi = torch::stack({torch::stack({*ux[0], *uy[0], *uz[0]}, 1),
+                                           torch::stack({*ux[1], *uy[1], *uz[1]}, 1),
+                                           torch::stack({*ux[2], *uy[2], *uz[2]}, 1)}, 1);
+        const auto gradU   = torch::matmul(gradUxi, invJInterior_);
+        const auto hessUxi = parametric_hessians_from_prepared(U, vp);
+        const auto invJT   = invJInterior_.transpose(1, 2);
+        InteriorHessian H;
+        for (int c = 0; c < 3; ++c) {
+            auto corrected = hessUxi[c];
+            for (int k = 0; k < 3; ++k)
+                corrected = corrected -
+                    gradU.index({torch::indexing::Slice(), c, k}).view({-1, 1, 1}) * hessGInterior_[k];
+            const auto hc = torch::matmul(invJT, torch::matmul(corrected, invJInterior_));
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    H(i, j, c) = hc.index({torch::indexing::Slice(), i, j});
+        }
+        return H;
+    }
+
     
     // Material parameters.
    
@@ -1541,10 +1635,7 @@ public:
             }
         }
 
-        auto hessianColl = this->template output<0>().ihess(
-            this->template input<0>(), interiorCollPts_.interior(),
-            var_knot_indices_interior_, var_coeff_indices_interior_,
-            G_knot_indices_interior_,   G_coeff_indices_interior_);
+        auto hessianColl = interior_hessian();
 
         auto& ux_xx=hessianColl(0,0,0); auto& ux_yy=hessianColl(1,1,0); auto& ux_zz=hessianColl(2,2,0);
         auto& uy_xy=hessianColl(0,1,1); auto& uz_xz=hessianColl(0,2,2);
