@@ -231,43 +231,48 @@ private:
         const auto uy_x = gradU.index({torch::indexing::Slice(), 1, 0});
         const auto uy_y = gradU.index({torch::indexing::Slice(), 1, 1});
 
-        torch::Tensor tractionValuesX =
-            torch::zeros({cache.eval.numeval}, gradU.options());
-        torch::Tensor tractionValuesY =
-            torch::zeros({cache.eval.numeval}, gradU.options());
-
-        int pointCtr = 0;
-        int sideCtr = 0;
+        // Traction sigma n per Neumann side, the points of each side one
+        // contiguous block; points after the last side stay zero
         std::vector<int> neumannSides = TFBC_SIDES_;
         for (const auto& force : FORCE_SIDES_) {
             neumannSides.push_back(std::get<0>(force));
         }
-
+        std::vector<torch::Tensor> partsX, partsY;
+        int64_t pointCtr = 0;
+        int sideCtr = 0;
         for (const int side : neumannSides) {
-            const int nVals = nrCollPts_ - tractionIntersectionCuts_[sideCtr];
-            for (int i = 0; i < nVals; ++i) {
-                const int idx = pointCtr + i;
-                if (side == 1) {
-                    tractionValuesX[idx] =
-                        -lambda_ * (ux_x[idx] + uy_y[idx]) - 2.0 * mu_ * ux_x[idx];
-                    tractionValuesY[idx] = -mu_ * (uy_x[idx] + ux_y[idx]);
-                } else if (side == 2) {
-                    tractionValuesX[idx] =
-                        lambda_ * (ux_x[idx] + uy_y[idx]) + 2.0 * mu_ * ux_x[idx];
-                    tractionValuesY[idx] = mu_ * (uy_x[idx] + ux_y[idx]);
-                } else if (side == 3) {
-                    tractionValuesX[idx] = -mu_ * (uy_x[idx] + ux_y[idx]);
-                    tractionValuesY[idx] =
-                        -lambda_ * (ux_x[idx] + uy_y[idx]) - 2.0 * mu_ * uy_y[idx];
-                } else if (side == 4) {
-                    tractionValuesX[idx] = mu_ * (uy_x[idx] + ux_y[idx]);
-                    tractionValuesY[idx] =
-                        lambda_ * (ux_x[idx] + uy_y[idx]) + 2.0 * mu_ * uy_y[idx];
-                }
+            const int64_t nVals = nrCollPts_ - tractionIntersectionCuts_[sideCtr];
+            const auto sl = torch::indexing::Slice(pointCtr, pointCtr + nVals);
+            const auto a = ux_x.index({sl}), b = uy_y.index({sl});
+            const auto c = uy_x.index({sl}), d = ux_y.index({sl});
+            if (side == 1) {
+                partsX.push_back(-lambda_ * (a + b) - 2.0 * mu_ * a);
+                partsY.push_back(-mu_ * (c + d));
+            } else if (side == 2) {
+                partsX.push_back(lambda_ * (a + b) + 2.0 * mu_ * a);
+                partsY.push_back(mu_ * (c + d));
+            } else if (side == 3) {
+                partsX.push_back(-mu_ * (c + d));
+                partsY.push_back(-lambda_ * (a + b) - 2.0 * mu_ * b);
+            } else if (side == 4) {
+                partsX.push_back(mu_ * (c + d));
+                partsY.push_back(lambda_ * (a + b) + 2.0 * mu_ * b);
+            } else {
+                partsX.push_back(torch::zeros({nVals}, gradU.options()));
+                partsY.push_back(torch::zeros({nVals}, gradU.options()));
             }
             pointCtr += nVals;
             ++sideCtr;
         }
+        if (pointCtr < cache.eval.numeval) {
+            partsX.push_back(torch::zeros({cache.eval.numeval - pointCtr}, gradU.options()));
+            partsY.push_back(torch::zeros({cache.eval.numeval - pointCtr}, gradU.options()));
+        }
+        if (partsX.empty()) {
+            return torch::zeros({0, 2}, gradU.options());
+        }
+        const torch::Tensor tractionValuesX = torch::cat(partsX);
+        const torch::Tensor tractionValuesY = torch::cat(partsY);
 
         return torch::stack({tractionValuesX, tractionValuesY}, 1);
     }
@@ -772,21 +777,12 @@ public:
         const auto uy_xy = hessU[1].index({torch::indexing::Slice(), 0, 1});
         const auto uy_yy = hessU[1].index({torch::indexing::Slice(), 1, 1});
 
-        // pre-allocation of the results
-        torch::Tensor divStressX = torch::zeros({interiorResidualCache_.eval.numeval}, gradU.options());
-        torch::Tensor divStressY = torch::zeros({interiorResidualCache_.eval.numeval}, gradU.options());
-
-        // calculation of the divergence of the stress tensor, this is what we're trying to minimize
-        for (int i = 0; i < interiorResidualCache_.eval.numeval; ++i) {
-            // x-direction
-            divStressX[i] = (lambda_ + 2 * mu_) * ux_xx[i] + 
-                            mu_ * ux_yy[i] + (lambda_ + mu_) * uy_xy[i];
-
-            // y-direction
-            divStressY[i] = mu_ * uy_xx[i] + (lambda_ + 2 * mu_) * uy_yy[i] + 
-                            (lambda_ + mu_) * ux_xy[i];
-            
-        }
+        // divergence of the stress tensor at all interior points at once, this
+        // is what we're trying to minimize
+        const torch::Tensor divStressX =
+            (lambda_ + 2 * mu_) * ux_xx + mu_ * ux_yy + (lambda_ + mu_) * uy_xy;
+        const torch::Tensor divStressY =
+            mu_ * uy_xx + (lambda_ + 2 * mu_) * uy_yy + (lambda_ + mu_) * ux_xy;
         
         // create a tensor of the divergence of the stress tensor
         torch::Tensor divStress = torch::stack({divStressX, divStressY}, /*dim=*/1);
