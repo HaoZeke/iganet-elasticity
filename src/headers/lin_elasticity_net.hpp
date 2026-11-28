@@ -472,6 +472,9 @@ public:
         }
     }
 
+    /// @brief Displacements of the std collocation solution (supervised mode)
+    torch::Tensor stdCollReference_;
+
     /// @brief helper function to load the std collocation displacements from a JSON file
     torch::Tensor loadDisplacements() {
         // create options for the tensor
@@ -891,8 +894,11 @@ public:
                 modifiedOutputs.slice(0, outputs.size(0) / 2, outputs.size(0)),
             }, 1);
 
-            // load the displacements from the std collocation solution
-            torch::Tensor stdCollDisplacements_ = loadDisplacements().to(netDisplacements_.options());
+            // the displacements of the std collocation solution, read from the
+            // JSON file on the first call only; they do not change in training
+            if (!stdCollReference_.defined())
+                stdCollReference_ = loadDisplacements().to(netDisplacements_.options());
+            const torch::Tensor& stdCollDisplacements_ = stdCollReference_;
 
             // supervised loss: MSE of net against standard collocation solution
             gsLoss = 1e9 * torch::mse_loss(netDisplacements_, stdCollDisplacements_);
